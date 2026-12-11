@@ -128,7 +128,8 @@ The MCP server provides the following tools for interacting with Figma:
 
 ### Document & Selection
 
-- `get_document_info` - Get information about the current Figma document
+- `get_document_info` - Get information about the current Figma document, including all pages and current page children
+- `set_current_page` - Switch the active page in Figma by `pageId`, `pageName`, or a `nodeId` on that page (loads the page for dynamic-page documents, useful before exporting images or inspecting another page)
 - `get_selection` - Get information about the current selection
 - `read_my_design` - Get detailed node information about the current selection without parameters
 - `get_node_info` - Get detailed information about a specific node

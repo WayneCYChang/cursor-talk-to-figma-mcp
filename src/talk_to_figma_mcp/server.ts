@@ -89,7 +89,7 @@ const WS_URL = serverUrl === 'localhost' ? `ws://${serverUrl}` : `wss://${server
 // Document Info Tool
 server.tool(
   "get_document_info",
-  "Get detailed information about the current Figma document",
+  "Get detailed information about the current Figma document, including the current page's children and the list of all pages in the document",
   {},
   async () => {
     try {
@@ -855,7 +855,7 @@ server.tool(
 // Export Node as Image Tool
 server.tool(
   "export_node_as_image",
-  "Export a node as an image from Figma",
+  "Export a node as an image from Figma. Because Figma loads pages dynamically, call set_current_page first if the target node is on a different page.",
   {
     nodeId: z.string().describe("The ID of the node to export"),
     format: z
@@ -2657,7 +2657,8 @@ type FigmaCommand =
   | "set_image_fill"
   | "rename_node"
   | "create_section"
-  | "set_parent";
+  | "set_parent"
+  | "set_current_page";
 
 type CommandParams = {
   get_document_info: Record<string, never>;
@@ -2828,6 +2829,11 @@ type CommandParams = {
     x?: number;
     y?: number;
     index?: number;
+  };
+  set_current_page: {
+    pageId?: string;
+    pageName?: string;
+    nodeId?: string;
   };
 
 };
@@ -3278,6 +3284,61 @@ server.tool(
           {
             type: "text",
             text: `Error setting parent: ${error instanceof Error ? error.message : String(error)
+              }`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// Set Current Page Tool
+server.tool(
+  "set_current_page",
+  "Switch the active page in Figma and load its contents. Use this before inspecting nodes or exporting images (e.g. export_node_as_image) on another page, since Figma dynamically loads pages. Provide pageId, pageName, or a nodeId located on the target page (use get_document_info to list all pages).",
+  {
+    pageId: z
+      .string()
+      .optional()
+      .describe("The ID of the page to switch to (e.g. from get_document_info)"),
+    pageName: z
+      .string()
+      .optional()
+      .describe("The name of the page to switch to (used if pageId is not provided)"),
+    nodeId: z
+      .string()
+      .optional()
+      .describe("Optional ID of a node on the target page; switches to the page containing this node"),
+  },
+  async ({ pageId, pageName, nodeId }: any) => {
+    try {
+      const hasPageId = typeof pageId === "string" && pageId.trim().length > 0;
+      const hasPageName = typeof pageName === "string" && pageName.length > 0;
+      const hasNodeId = typeof nodeId === "string" && nodeId.trim().length > 0;
+
+      if (!hasPageId && !hasPageName && !hasNodeId) {
+        throw new Error("Provide at least one of pageId, pageName, or nodeId");
+      }
+
+      const result = await sendCommandToFigma("set_current_page", {
+        pageId: hasPageId ? pageId.trim() : undefined,
+        pageName: hasPageName ? pageName : undefined,
+        nodeId: hasNodeId ? nodeId.trim() : undefined,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(result),
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error setting current page: ${error instanceof Error ? error.message : String(error)
               }`,
           },
         ],

@@ -262,12 +262,29 @@ async function handleCommand(command, params) {
       return await createSection(params);
     case "set_parent":
       return await setParent(params);
+    case "set_current_page":
+      return await setCurrentPage(params);
     default:
       throw new Error(`Unknown command: ${command}`);
   }
 }
 
 // Command implementations
+
+function isPageDividerNode(page) {
+  try {
+    return Boolean("isPageDivider" in page && page.isPageDivider);
+  } catch (e) {
+    return false;
+  }
+}
+
+function formatAvailablePages(pages) {
+  return pages
+    .filter((p) => !isPageDividerNode(p))
+    .map((p) => `"${p.name}" (${p.id})`)
+    .join(", ");
+}
 
 async function getDocumentInfo() {
   await figma.currentPage.loadAsync();
@@ -276,6 +293,7 @@ async function getDocumentInfo() {
     name: page.name,
     id: page.id,
     type: page.type,
+    documentName: figma.root.name,
     children: page.children.map((node) => ({
       id: node.id,
       name: node.name,
@@ -286,13 +304,179 @@ async function getDocumentInfo() {
       name: page.name,
       childCount: page.children.length,
     },
-    pages: [
-      {
-        id: page.id,
-        name: page.name,
-        childCount: page.children.length,
-      },
-    ],
+    pages: figma.root.children.map((p) => {
+      const pageInfo = {
+        id: p.id,
+        name: p.name,
+        isCurrent: p.id === page.id,
+      };
+      if (p.id === page.id) {
+        pageInfo.childCount = page.children.length;
+      }
+      if (isPageDividerNode(p)) {
+        pageInfo.isPageDivider = true;
+      }
+      return pageInfo;
+    }),
+  };
+}
+
+async function setCurrentPage(params) {
+  const { pageId, pageName, nodeId } = params || {};
+
+  const hasPageId = typeof pageId === "string" && pageId.trim().length > 0;
+  const hasPageName = typeof pageName === "string" && pageName.length > 0;
+  const hasNodeId = typeof nodeId === "string" && nodeId.trim().length > 0;
+
+  if (!hasPageId && !hasPageName && !hasNodeId) {
+    throw new Error("Provide at least one of pageId, pageName, or nodeId");
+  }
+
+  const pages = figma.root.children;
+  let targetPage = null;
+
+  if (hasPageId) {
+    const trimmedPageId = pageId.trim();
+    targetPage = pages.find((p) => p.id === trimmedPageId);
+
+    if (
+      !targetPage &&
+      trimmedPageId.indexOf("-") !== -1 &&
+      trimmedPageId.indexOf(":") === -1
+    ) {
+      const normalizedPageId = trimmedPageId.replace(/-/g, ":");
+      targetPage = pages.find((p) => p.id === normalizedPageId);
+    }
+
+    if (!targetPage) {
+      let maybeNode = await figma.getNodeByIdAsync(trimmedPageId);
+      if (
+        !maybeNode &&
+        trimmedPageId.indexOf("-") !== -1 &&
+        trimmedPageId.indexOf(":") === -1
+      ) {
+        maybeNode = await figma.getNodeByIdAsync(
+          trimmedPageId.replace(/-/g, ":")
+        );
+      }
+
+      if (maybeNode && maybeNode.type !== "PAGE") {
+        throw new Error(
+          `Node "${maybeNode.name}" (${trimmedPageId}) is a ${maybeNode.type}, not a PAGE. Pass it as nodeId to switch to its containing page. Available pages: ${formatAvailablePages(pages)}`
+        );
+      }
+
+      throw new Error(
+        `Page not found with ID: ${trimmedPageId}. Available pages: ${formatAvailablePages(pages)}`
+      );
+    }
+  } else if (hasPageName) {
+    const nonDividerPages = pages.filter((p) => !isPageDividerNode(p));
+
+    // 1. Exact match
+    let matches = nonDividerPages.filter((p) => p.name === pageName);
+
+    // 2. Trimmed exact match
+    if (matches.length === 0) {
+      const trimmedName = pageName.trim();
+      matches = nonDividerPages.filter((p) => p.name.trim() === trimmedName);
+    }
+
+    // 3. Case-insensitive trimmed match
+    if (matches.length === 0) {
+      const normalizedName = pageName.trim().toLowerCase();
+      matches = nonDividerPages.filter(
+        (p) => p.name.trim().toLowerCase() === normalizedName
+      );
+    }
+
+    if (matches.length === 0) {
+      throw new Error(
+        `Page not found with name: "${pageName}". Available pages: ${formatAvailablePages(pages)}`
+      );
+    }
+
+    if (matches.length > 1) {
+      const matchList = matches
+        .map((p) => `"${p.name}" (${p.id})`)
+        .join(", ");
+      throw new Error(
+        `Multiple pages match name "${pageName}": ${matchList}. Please specify pageId to disambiguate.`
+      );
+    }
+
+    targetPage = matches[0];
+  } else if (hasNodeId) {
+    const trimmedNodeId = nodeId.trim();
+    let node = await figma.getNodeByIdAsync(trimmedNodeId);
+
+    if (
+      !node &&
+      trimmedNodeId.indexOf("-") !== -1 &&
+      trimmedNodeId.indexOf(":") === -1
+    ) {
+      node = await figma.getNodeByIdAsync(trimmedNodeId.replace(/-/g, ":"));
+    }
+
+    if (!node) {
+      throw new Error(`Node not found with ID: ${trimmedNodeId}`);
+    }
+
+    let current = node;
+    while (current && current.type !== "PAGE") {
+      current = current.parent;
+    }
+
+    if (!current || current.type !== "PAGE") {
+      throw new Error(
+        `Could not determine containing page for node: ${trimmedNodeId}`
+      );
+    }
+
+    targetPage = current;
+  }
+
+  if (isPageDividerNode(targetPage)) {
+    throw new Error(
+      `Cannot switch to page divider "${targetPage.name}" (ID: ${targetPage.id})`
+    );
+  }
+
+  const previousPage = {
+    id: figma.currentPage.id,
+    name: figma.currentPage.name,
+  };
+
+  const alreadyCurrent = figma.currentPage.id === targetPage.id;
+
+  if (!alreadyCurrent) {
+    if (typeof figma.setCurrentPageAsync === "function") {
+      await figma.setCurrentPageAsync(targetPage);
+    } else {
+      await targetPage.loadAsync();
+      figma.currentPage = targetPage;
+    }
+  }
+
+  await figma.currentPage.loadAsync();
+
+  const currentPage = figma.currentPage;
+  return {
+    id: currentPage.id,
+    name: currentPage.name,
+    type: currentPage.type,
+    switched: !alreadyCurrent,
+    previousPage: previousPage,
+    currentPage: {
+      id: currentPage.id,
+      name: currentPage.name,
+      childCount: currentPage.children.length,
+    },
+    children: currentPage.children.map((node) => ({
+      id: node.id,
+      name: node.name,
+      type: node.type,
+    })),
   };
 }
 

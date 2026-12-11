@@ -64,6 +64,9 @@ const logger = {
 
 // WebSocket connection and request tracking
 let ws: WebSocket | null = null;
+let wsHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+const WS_HEARTBEAT_INTERVAL_MS = 25000;
 const pendingRequests = new Map<string, {
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
@@ -73,6 +76,7 @@ const pendingRequests = new Map<string, {
 
 // Track which channel each client is in
 let currentChannel: string | null = null;
+let lastJoinedChannel: string | null = null;
 
 // Create MCP server
 const server = new McpServer({
@@ -2866,25 +2870,72 @@ function processFigmaNodeResponse(result: unknown): any {
   return result;
 }
 
+function stopWsHeartbeat() {
+  if (wsHeartbeatTimer) {
+    clearInterval(wsHeartbeatTimer);
+    wsHeartbeatTimer = null;
+  }
+}
+
+function startWsHeartbeat(socket: WebSocket) {
+  stopWsHeartbeat();
+  wsHeartbeatTimer = setInterval(() => {
+    if (ws === socket && socket.readyState === WebSocket.OPEN) {
+      try {
+        socket.ping();
+        socket.send(JSON.stringify({ type: "ping" }));
+      } catch (error) {
+        logger.warn(
+          `Failed to send WebSocket heartbeat: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+  }, WS_HEARTBEAT_INTERVAL_MS);
+}
+
 // Update the connectToFigma function
 function connectToFigma(port: number = 3055) {
-  // If already connected, do nothing
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    logger.info('Already connected to Figma');
+  // If already connected or connecting, do nothing
+  if (
+    ws &&
+    (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
+  ) {
+    logger.info('Already connected or connecting to Figma');
     return;
+  }
+
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
   }
 
   const wsUrl = serverUrl === 'localhost' ? `${WS_URL}:${port}` : WS_URL;
   logger.info(`Connecting to Figma socket server at ${wsUrl}...`);
-  ws = new WebSocket(wsUrl);
+  const socket = new WebSocket(wsUrl);
+  ws = socket;
 
-  ws.on('open', () => {
+  socket.on('open', () => {
+    if (ws !== socket) return;
     logger.info('Connected to Figma socket server');
-    // Reset channel on new connection
+    startWsHeartbeat(socket);
+
+    // Reset active channel until (re-)joined
     currentChannel = null;
+
+    // Automatically rejoin the last channel after a reconnect
+    if (lastJoinedChannel) {
+      const channelToRejoin = lastJoinedChannel;
+      logger.info(`Rejoining previous channel: ${channelToRejoin}`);
+      joinChannel(channelToRejoin).catch((error) => {
+        logger.warn(
+          `Failed to rejoin channel ${channelToRejoin}: ${error instanceof Error ? error.message : String(error)}`
+        );
+      });
+    }
   });
 
-  ws.on("message", (data: any) => {
+  socket.on("message", (data: any) => {
+    if (ws !== socket) return;
     try {
       // Define a more specific type with an index signature to allow any property access
       interface ProgressMessage {
@@ -2895,6 +2946,10 @@ function connectToFigma(port: number = 3055) {
       }
 
       const json = JSON.parse(data) as ProgressMessage;
+
+      if (json.type === 'pong') {
+        return;
+      }
 
       // Handle progress updates
       if (json.type === 'progress_update') {
@@ -2940,6 +2995,10 @@ function connectToFigma(port: number = 3055) {
       logger.debug(`Received message: ${JSON.stringify(myResponse)}`);
       logger.log('myResponse' + JSON.stringify(myResponse));
 
+      if (!myResponse || typeof myResponse !== 'object') {
+        return;
+      }
+
       // Handle response to a request
       if (
         myResponse.id &&
@@ -2968,13 +3027,17 @@ function connectToFigma(port: number = 3055) {
     }
   });
 
-  ws.on('error', (error) => {
+  socket.on('error', (error) => {
+    if (ws !== socket) return;
     logger.error(`Socket error: ${error}`);
   });
 
-  ws.on('close', () => {
+  socket.on('close', () => {
+    if (ws !== socket) return;
     logger.info('Disconnected from Figma socket server');
+    stopWsHeartbeat();
     ws = null;
+    currentChannel = null;
 
     // Reject all pending requests
     for (const [id, request] of pendingRequests.entries()) {
@@ -2985,7 +3048,13 @@ function connectToFigma(port: number = 3055) {
 
     // Attempt to reconnect
     logger.info('Attempting to reconnect in 2 seconds...');
-    setTimeout(() => connectToFigma(port), 2000);
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+    }
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null;
+      connectToFigma(port);
+    }, 2000);
   });
 }
 
@@ -2998,6 +3067,7 @@ async function joinChannel(channelName: string): Promise<void> {
   try {
     await sendCommandToFigma("join", { channel: channelName });
     currentChannel = channelName;
+    lastJoinedChannel = channelName;
     logger.info(`Joined channel: ${channelName}`);
   } catch (error) {
     logger.error(`Failed to join channel: ${error instanceof Error ? error.message : String(error)}`);

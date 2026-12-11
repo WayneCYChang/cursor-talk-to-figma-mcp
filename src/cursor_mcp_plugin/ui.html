@@ -389,7 +389,48 @@
         pendingRequests: new Map(),
         channel: null,
         commandTracking: new Map(),
+        heartbeatTimer: null,
+        reconnectTimer: null,
+        reconnectAttempts: 0,
+        manualDisconnect: false,
+        wasConnected: false,
       };
+
+      const HEARTBEAT_INTERVAL_MS = 25000;
+      const RECONNECT_BASE_DELAY_MS = 2000;
+      const RECONNECT_MAX_DELAY_MS = 10000;
+
+      function startHeartbeat(socket) {
+        stopHeartbeat();
+        state.heartbeatTimer = setInterval(() => {
+          if (state.socket === socket && socket.readyState === WebSocket.OPEN) {
+            try {
+              socket.send(
+                JSON.stringify({
+                  type: "ping",
+                  channel: state.channel,
+                })
+              );
+            } catch (error) {
+              console.warn("Heartbeat send failed:", error);
+            }
+          }
+        }, HEARTBEAT_INTERVAL_MS);
+      }
+
+      function stopHeartbeat() {
+        if (state.heartbeatTimer) {
+          clearInterval(state.heartbeatTimer);
+          state.heartbeatTimer = null;
+        }
+      }
+
+      function clearReconnectTimer() {
+        if (state.reconnectTimer) {
+          clearTimeout(state.reconnectTimer);
+          state.reconnectTimer = null;
+        }
+      }
 
       // --- Anonymous analytics (GA4 Measurement Protocol) ---
       const analytics = (() => {
@@ -491,7 +532,7 @@
 
         // Add instructions for localhost when disconnected
         if (!isConnected) {
-          statusMessage += `<br><br>Run this in your terminal, then connect<br><code>bunx cursor-talk-to-figma-socket</code>`;
+          statusMessage += `<br><br>Run this in your terminal, then connect<br><code>bun socket</code> (local) or <code>bunx cursor-talk-to-figma-socket</code>`;
         }
 
         connectionStatus.innerHTML = statusMessage;
@@ -514,43 +555,102 @@
         }
       }
 
+      function updateReconnectingStatus(message) {
+        state.connected = false;
+        connectionStatus.innerHTML =
+          message +
+          `<br><br>Make sure the socket server is running:<br><code>bun socket</code> (local) or <code>bunx cursor-talk-to-figma-socket</code>`;
+        connectionStatus.className = "status info";
+        connectButton.textContent = "Disconnect";
+        connectButton.className = "secondary";
+        portInput.disabled = true;
+      }
+
+      function scheduleReconnect() {
+        clearReconnectTimer();
+        state.reconnectAttempts += 1;
+        const delay = Math.min(
+          RECONNECT_BASE_DELAY_MS * Math.pow(1.5, state.reconnectAttempts - 1),
+          RECONNECT_MAX_DELAY_MS
+        );
+        const seconds = Math.round(delay / 1000);
+        const channelHint = state.channel
+          ? ` (channel: <strong>${state.channel}</strong>)`
+          : "";
+        updateReconnectingStatus(
+          `Connection lost. Reconnecting in ${seconds}s${channelHint}...`
+        );
+        state.reconnectTimer = setTimeout(() => {
+          state.reconnectTimer = null;
+          if (!state.manualDisconnect) {
+            connectToServer(state.serverPort, true);
+          }
+        }, delay);
+      }
+
       // Connect to WebSocket server
-      async function connectToServer(port) {
+      async function connectToServer(port, isReconnect = false) {
         try {
-          if (state.connected && state.socket) {
-            updateConnectionStatus(true, "Already connected to server");
+          clearReconnectTimer();
+
+          if (
+            state.socket &&
+            (state.socket.readyState === WebSocket.OPEN ||
+              state.socket.readyState === WebSocket.CONNECTING)
+          ) {
+            if (state.connected) {
+              updateConnectionStatus(true, "Already connected to server");
+            }
             return;
+          }
+
+          if (!isReconnect) {
+            state.manualDisconnect = false;
+            state.reconnectAttempts = 0;
           }
 
           state.serverPort = port;
           const wsUrl = `ws://localhost:${port}`;
 
-          state.socket = new WebSocket(wsUrl);
+          const socket = new WebSocket(wsUrl);
+          state.socket = socket;
 
-          state.socket.onopen = () => {
-            // Generate random channel name
-            const channelName = generateChannelName();
+          socket.onopen = () => {
+            if (state.socket !== socket) return;
+
+            // Reuse existing channel on reconnect so the MCP client stays paired
+            const channelName = state.channel || generateChannelName();
             console.log("Joining channel:", channelName);
             state.channel = channelName;
+            state.reconnectAttempts = 0;
 
             // Join the channel using the same format as App.tsx
-            state.socket.send(
+            socket.send(
               JSON.stringify({
                 type: "join",
                 channel: channelName.trim(),
               })
             );
+            startHeartbeat(socket);
           };
 
-          state.socket.onmessage = (event) => {
+          socket.onmessage = (event) => {
+            if (state.socket !== socket) return;
+
             try {
               const data = JSON.parse(event.data);
+
+              if (data.type === "pong") {
+                return;
+              }
+
               console.log("Received message:", data);
 
               if (data.type === "system") {
                 // Successfully joined channel
                 if (data.message && data.message.result) {
                   state.connected = true;
+                  state.wasConnected = true;
                   const channelName = data.channel;
                   updateConnectionStatus(
                     true,
@@ -574,8 +674,9 @@
                 }
               } else if (data.type === "error") {
                 console.error("Error:", data.message);
+                state.manualDisconnect = true;
                 updateConnectionStatus(false, `Error: ${data.message}`);
-                state.socket.close();
+                socket.close();
               }
 
               handleSocketMessage(data);
@@ -584,40 +685,60 @@
             }
           };
 
-          state.socket.onclose = () => {
+          socket.onclose = () => {
+            if (state.socket !== socket) return;
+            stopHeartbeat();
             state.connected = false;
             state.socket = null;
-            updateConnectionStatus(false, "Disconnected from server");
+
+            if (!state.manualDisconnect && state.wasConnected) {
+              scheduleReconnect();
+            } else {
+              updateConnectionStatus(false, "Disconnected from server");
+            }
           };
 
-          state.socket.onerror = (error) => {
+          socket.onerror = (error) => {
+            if (state.socket !== socket) return;
             console.error("WebSocket error:", error);
-            updateConnectionStatus(false, "Connection error");
-            state.connected = false;
-            state.socket = null;
           };
         } catch (error) {
           console.error("Connection error:", error);
-          updateConnectionStatus(
-            false,
-            `Connection error: ${error.message || "Unknown error"}`
-          );
+          if (!state.manualDisconnect && state.wasConnected) {
+            scheduleReconnect();
+          } else {
+            updateConnectionStatus(
+              false,
+              `Connection error: ${error.message || "Unknown error"}`
+            );
+          }
         }
       }
 
       // Disconnect from websocket server
       function disconnectFromServer() {
+        state.manualDisconnect = true;
+        state.wasConnected = false;
+        state.reconnectAttempts = 0;
+        clearReconnectTimer();
+        stopHeartbeat();
+
         if (state.socket) {
-          state.socket.close();
+          const oldSocket = state.socket;
           state.socket = null;
-          state.connected = false;
-          updateConnectionStatus(false, "Disconnected from server");
+          oldSocket.close();
         }
+        state.connected = false;
+        state.channel = null;
+        updateConnectionStatus(false, "Disconnected from server");
       }
 
       // Handle messages from the WebSocket
       async function handleSocketMessage(payload) {
-        const data = payload.message;
+        const data = payload && payload.message;
+        if (!data || typeof data !== "object") {
+          return;
+        }
         console.log("handleSocketMessage", data);
 
         // If it's a response to a previous request
@@ -787,15 +908,20 @@
 
       // Replace the separate connect/disconnect button listeners with a single toggle
       connectButton.addEventListener("click", () => {
-        if (state.connected) {
+        if (
+          state.connected ||
+          state.reconnectTimer ||
+          (state.socket && state.socket.readyState === WebSocket.CONNECTING)
+        ) {
           updateConnectionStatus(false, "Disconnecting...");
           connectionStatus.className = "status info";
           disconnectFromServer();
         } else {
           const port = parseInt(portInput.value, 10) || 3055;
+          state.channel = null;
           updateConnectionStatus(false, "Connecting...");
           connectionStatus.className = "status info";
-          connectToServer(port);
+          connectToServer(port, false);
         }
       });
 

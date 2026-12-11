@@ -5,6 +5,13 @@ import { Server, ServerWebSocket } from "bun";
 // Store clients by channel
 const channels = new Map<string, Set<ServerWebSocket<any>>>();
 
+const port = Number(process.env.PORT) || 3055;
+const rawIdleTimeout = process.env.WS_IDLE_TIMEOUT;
+const idleTimeout =
+  rawIdleTimeout !== undefined && rawIdleTimeout !== ""
+    ? Math.min(960, Math.max(0, Number(rawIdleTimeout) || 0))
+    : 0; // 0 disables Bun's default 120s idle disconnect (max allowed by Bun is 960s)
+
 function handleConnection(ws: ServerWebSocket<any>) {
   // Don't add to clients immediately - wait for channel join
   console.log("New client connected");
@@ -14,32 +21,10 @@ function handleConnection(ws: ServerWebSocket<any>) {
     type: "system",
     message: "Please join a channel to start chatting",
   }));
-
-  ws.close = () => {
-    console.log("Client disconnected");
-
-    // Remove client from their channel
-    channels.forEach((clients, channelName) => {
-      if (clients.has(ws)) {
-        clients.delete(ws);
-
-        // Notify other clients in same channel
-        clients.forEach((client) => {
-          if (client.readyState === WebSocket.OPEN) {
-            client.send(JSON.stringify({
-              type: "system",
-              message: "A user has left the channel",
-              channel: channelName
-            }));
-          }
-        });
-      }
-    });
-  };
 }
 
 const server = Bun.serve({
-  port: 3055,
+  port,
   // uncomment this to allow connections in windows wsl
   // hostname: "0.0.0.0",
   fetch(req: Request, server: Server) {
@@ -73,10 +58,19 @@ const server = Bun.serve({
     });
   },
   websocket: {
+    idleTimeout,
+    maxPayloadLength: 64 * 1024 * 1024, // 64 MB to support large PNG exports
     open: handleConnection,
     message(ws: ServerWebSocket<any>, message: string | Buffer) {
       try {
         const data = JSON.parse(message as string);
+
+        // Handle lightweight keepalive pings without flooding logs
+        if (data.type === "ping") {
+          ws.send(JSON.stringify({ type: "pong", timestamp: Date.now() }));
+          return;
+        }
+
         console.log(`\n=== Received message from client ===`);
         console.log(`Type: ${data.type}, Channel: ${data.channel || 'N/A'}`);
         if (data.message?.command) {
@@ -200,12 +194,32 @@ const server = Bun.serve({
       }
     },
     close(ws: ServerWebSocket<any>) {
-      // Remove client from their channel
-      channels.forEach((clients) => {
-        clients.delete(ws);
+      console.log("Client disconnected");
+
+      // Remove client from their channel and notify remaining peers
+      channels.forEach((clients, channelName) => {
+        if (clients.has(ws)) {
+          clients.delete(ws);
+
+          clients.forEach((client) => {
+            if (client.readyState === WebSocket.OPEN) {
+              client.send(JSON.stringify({
+                type: "system",
+                message: "A user has left the channel",
+                channel: channelName
+              }));
+            }
+          });
+
+          if (clients.size === 0) {
+            channels.delete(channelName);
+          }
+        }
       });
     }
   }
 });
 
-console.log(`WebSocket server running on port ${server.port}`);
+console.log(
+  `WebSocket server running on port ${server.port} (idleTimeout: ${idleTimeout === 0 ? "disabled" : `${idleTimeout}s`})`
+);
